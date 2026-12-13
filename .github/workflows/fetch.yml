@@ -1,0 +1,41 @@
+name: Fetch prices
+on:
+  workflow_dispatch:
+    inputs:
+      pair: { description: "Pair, e.g. GBPUSD", default: "GBPUSD" }
+      years: { description: "Years, comma separated", default: "2026" }
+permissions:
+  contents: write
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      months: ${{ steps.m.outputs.months }}
+    steps:
+      - id: m
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          ys=[int(y) for y in "${{ inputs.years }}".split(",") if y.strip()]
+          print("months="+json.dumps([{"y":y,"m":m} for y in ys for m in range(1,13)]))
+          PY
+  fetch:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        include: ${{ fromJson(needs.plan.outputs.months) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch ${{ matrix.y }}-${{ matrix.m }}
+        env:
+          PAIR: ${{ inputs.pair }}
+          CACHE: data/cache
+          DELAY: "0.5"
+        run: |
+          git config user.name "xarg-bot"
+          git config user.email "xarg-bot@users.noreply.github.com"
+          python3 tools/fetch_month.py ${{ matrix.y }} ${{ matrix.m }}
