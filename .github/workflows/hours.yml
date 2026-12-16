@@ -8,17 +8,32 @@ on:
 permissions:
   contents: write
 jobs:
-  fetch:
+  plan:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    outputs:
+      jobs: ${{ steps.m.outputs.jobs }}
+    steps:
+      - id: m
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          ps=[p.strip() for p in "${{ inputs.pairs }}".split(",") if p.strip()]
+          ys=range(int("${{ inputs.from }}"),int("${{ inputs.to }}")+1)
+          print("jobs="+json.dumps([{"p":p,"y":y} for p in ps for y in ys]))
+          PY
+  fetch:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        include: ${{ fromJson(needs.plan.outputs.jobs) }}
     steps:
       - uses: actions/checkout@v4
-      - name: Fetch
-        run: python3 tools/fetch_hours.py "${{ inputs.pairs }}" ${{ inputs.from }} ${{ inputs.to }}
-      - name: Commit
+      - name: Fetch ${{ matrix.p }} ${{ matrix.y }}
         run: |
           git config user.name "xarg-bot"
           git config user.email "xarg-bot@users.noreply.github.com"
-          git add data/hours
-          git commit -m "Hourly prices: ${{ inputs.pairs }}" || exit 0
-          for i in 1 2 3 4 5; do git pull --rebase -q && git push -q && break; sleep 5; done
+          python3 tools/fetch_hours.py ${{ matrix.p }} ${{ matrix.y }} ${{ matrix.y }}
