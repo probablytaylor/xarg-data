@@ -1,41 +1,68 @@
 name: Fetch prices
+# Downloads bid + ask candles (hourly and 1-minute) for every market in tools/markets.py.
+# Each finished file is saved to the repo straight away. A round runs for under six hours and
+# then starts the next round by itself until nothing is left. Safe to stop and re-run at any time.
 on:
   workflow_dispatch:
     inputs:
-      pair: { description: "Pair, e.g. GBPUSD", default: "GBPUSD" }
-      years: { description: "Years, comma separated", default: "2026" }
+      workers: { description: "Machines working at once (max 20)", default: "18" }
+      rounds_left: { description: "How many more rounds may follow this one", default: "40" }
+      prev_remaining: { description: "Internal: files left before this round", default: "0" }
 permissions:
   contents: write
+  actions: write
+concurrency:
+  group: fetch-prices-${{ github.ref_name }}
+  cancel-in-progress: false
 jobs:
   plan:
     runs-on: ubuntu-latest
     outputs:
-      months: ${{ steps.m.outputs.months }}
+      w: ${{ steps.m.outputs.w }}
     steps:
       - id: m
-        run: |
-          python3 - <<'PY' >> "$GITHUB_OUTPUT"
-          import json
-          ys=[int(y) for y in "${{ inputs.years }}".split(",") if y.strip()]
-          print("months="+json.dumps([{"y":y,"m":m} for y in ys for m in range(1,13)]))
-          PY
-  fetch:
+        env:
+          WORKERS: ${{ inputs.workers }}
+        run: python3 -c "import json,os;print('w='+json.dumps(list(range(max(1,min(20,int(os.environ['WORKERS'])))))))" >> "$GITHUB_OUTPUT"
+  work:
     needs: plan
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 350
     strategy:
       fail-fast: false
-      max-parallel: 20
       matrix:
-        include: ${{ fromJson(needs.plan.outputs.months) }}
+        w: ${{ fromJson(needs.plan.outputs.w) }}
     steps:
       - uses: actions/checkout@v4
-      - name: Fetch ${{ matrix.y }}-${{ matrix.m }}
+        with:
+          ref: ${{ github.ref_name }}
+      - name: Worker ${{ matrix.w }}
         env:
-          PAIR: ${{ inputs.pair }}
-          CACHE: data/cache
-          DELAY: "0.5"
+          WORKERS: ${{ inputs.workers }}
         run: |
           git config user.name "xarg-bot"
           git config user.email "xarg-bot@users.noreply.github.com"
-          python3 tools/fetch_month.py ${{ matrix.y }} ${{ matrix.m }}
+          n=$(python3 -c "import os;print(max(1,min(20,int(os.environ['WORKERS']))))")
+          python3 tools/fetch_all.py work ${{ matrix.w }} "$n" 320
+  next:
+    needs: work
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+      - name: Start the next round if there is more to do
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKERS: ${{ inputs.workers }}
+          ROUNDS: ${{ inputs.rounds_left }}
+          PREV: ${{ inputs.prev_remaining }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          left=$(python3 tools/fetch_all.py count)
+          echo "files left: $left (before this round: $PREV), rounds left: $ROUNDS"
+          if [ "$left" -eq 0 ]; then echo "All done."; exit 0; fi
+          if [ "$ROUNDS" -le 0 ]; then echo "Round limit reached; run the workflow again to continue."; exit 0; fi
+          if [ "$PREV" -gt 0 ] && [ "$left" -ge "$PREV" ]; then echo "No progress this round; stopping."; exit 1; fi
+          gh workflow run fetch.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH" -f workers="$WORKERS" -f rounds_left="$((ROUNDS - 1))" -f prev_remaining="$left"
